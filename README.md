@@ -61,8 +61,24 @@ From the installed directory:
 | `.\mpofix.exe fix` | Skip if already `OnPrimary`; otherwise attempt repair, including when detection is `Unknown`. |
 | `.\mpofix.exe fix --force` | Reapply the configuration even if detection says it is already correct. |
 | `.\mpofix.exe settle-fix --delay=15 --retries=3` | Wait, check, and retry, then attempt a forced repair if still unresolved. |
+| `.\mpofix.exe fix --gentle` | Non-resetting repair (see below). Accepts `--dry-run`, `--force` and `--step N`. |
 
 **Run `status` and `fix --dry-run` before enabling automation**, then try a real repair only when display flicker is acceptable. `--dry-run` and `--force` are parsed only by `fix`. In particular, **`settle-fix --dry-run` does not provide a dry run**: the flag is ignored and a real repair can occur.
+
+### Gentle Mode (`fix --gentle`)
+
+The default `fix` reapplies the NVAPI config with `DriverReloadAllowed | ForceModeEnumeration`, which can drop an HDMI 2.1 link for tens of seconds. `fix --gentle` never uses those flags (or CCD `SDC_FORCE_MODE_ENUMERATION`). It tries these steps in order and stops at the first one that verifies `OnPrimary` (checked 1.5 s and 3 s after each step):
+
+| Step | Action | Flags |
+| --- | --- | --- |
+| `1a` | CCD `SetDisplayConfig` on the active config with the GDI-primary path moved to index 0 (path priority order). | `SDC_APPLY \| SDC_USE_SUPPLIED_DISPLAY_CONFIG \| SDC_ALLOW_CHANGES` (`0x4A0`) |
+| `1b` | Only if `1a` left the planes unchanged: same, plus `SDC_NO_OPTIMIZATION`. | `0x5A0` |
+| `2` | NVAPI `SetDisplayConfig` on the current config. | `ForceCommitVideoPresentNetwork` (`0x10`) |
+| `3` | NVAPI `SetDisplayConfig` with every path's `sourceId` set to 0, so the driver assigns source 0 to the GDI primary. Source modes, positions and targets are preserved. | `0x10` |
+
+After each step it compares every display that was active (by CCD target) against the starting baseline: still active, same resolution, position, refresh rate and HDR state. On any drop or change it logs the details, watches up to 60 s for the display to come back, and exits `4` without trying further steps.
+
+`--step 1` runs `1a` plus the conditional `1b`; `--step 1a`, `1b`, `2` or `3` runs just that step. Like `fix`, it skips when already `OnPrimary` unless `--force` is given. Gentle mode writes every step to `%LOCALAPPDATA%\mpofix.log`.
 
 ### Settle and Retry Behavior
 
@@ -112,9 +128,12 @@ Here, `MPO: YES` and the word "active" reflect the detector's plane-count heuris
 | `0` | `status` completed, or `settle-fix` found `OnPrimary` and skipped repair. `status` returns 0 even when it prints a mismatch or "No displays found"; read its output. |
 | `1` | `fix` failed (including failed verification), or an unrecognized command was supplied. |
 | `2` | `fix` returned success, including an already-correct no-op or successful dry run; or `settle-fix` returned success from a repair attempt. It does not always mean a change occurred. |
-| `3` | `settle-fix` remained unresolved after its forced fallback. |
+| `3` | `settle-fix` remained unresolved after its forced fallback, or `fix --gentle` ran all requested steps without reaching `OnPrimary`. |
+| `4` | `fix --gentle` detected a dropped display or a changed mode/position/refresh/HDR state and stopped. |
 
-`settle-fix` and deprecated `watch` append timestamped progress and outcomes to `%LOCALAPPDATA%\mpofix.log` for the account running the task. This is **not a full console transcript**: detailed detector/NVAPI output and final status tables are console-only. `status` and `fix` do not write this log. Log writes are best-effort, so an unwritable location may leave no file.
+`fix --gentle` returns `0` when already `OnPrimary` (or after a dry run), `2` when a step moved MPO to the primary, and `1` on errors.
+
+`settle-fix` and deprecated `watch` append timestamped progress and outcomes to `%LOCALAPPDATA%\mpofix.log` for the account running the task. This is **not a full console transcript**: detailed detector/NVAPI output and final status tables are console-only. `status` and plain `fix` do not write this log (`fix --gentle` does). Log writes are best-effort, so an unwritable location may leave no file.
 
 Task Scheduler can display application exit code 2 as **`0x2`**. When the action actually launched MpoFix, that is MpoFix's success result, not a generic failure. Check Task History and the latest log entry to distinguish it from a scheduler launch/path error. Treat `0` and `2` as successful MpoFix outcomes, with the command-specific caveats above.
 

@@ -1,10 +1,11 @@
 ﻿using MpoFix;
 
-// Exit codes: 0=ok (already correct), 1=error, 2=fixed successfully, 3=unresolved
+// Exit codes: 0=ok (already correct), 1=error, 2=fixed successfully, 3=unresolved, 4=display dropped/changed (gentle)
 const int EXIT_OK = 0;
 const int EXIT_ERROR = 1;
 const int EXIT_FIXED = 2;
 const int EXIT_UNRESOLVED = 3;
+const int EXIT_DISPLAY_DISTURBED = 4;
 
 // File logging for hidden scheduled task visibility
 var logPath = Path.Combine(
@@ -28,6 +29,45 @@ if (args[0] is "fix" or "-f")
 {
     bool dryRun = args.Contains("--dry-run");
     bool force = args.Contains("--force");
+
+    if (args.Contains("--gentle"))
+    {
+        string? step = null;
+        int stepIdx = Array.IndexOf(args, "--step");
+        var stepEq = args.FirstOrDefault(a => a.StartsWith("--step="));
+        if (stepIdx >= 0)
+            step = stepIdx + 1 < args.Length ? args[stepIdx + 1] : "";
+        else if (stepEq is not null)
+            step = stepEq["--step=".Length..];
+
+        if (step is not null && !GentleFixer.Steps.Contains(step))
+        {
+            Console.Error.WriteLine($"Invalid --step '{step}'. Valid: {string.Join(", ", GentleFixer.Steps)}");
+            return EXIT_ERROR;
+        }
+
+        Console.WriteLine("=== Before ===");
+        MpoDetector.PrintStatus();
+        Console.WriteLine();
+
+        var result = GentleFixer.Run(Log, step, dryRun, force);
+
+        if (!dryRun && result != GentleResult.AlreadyOk)
+        {
+            Console.WriteLine();
+            Console.WriteLine("=== After ===");
+            MpoDetector.PrintStatus();
+        }
+
+        return result switch
+        {
+            GentleResult.AlreadyOk => EXIT_OK,
+            GentleResult.Fixed => EXIT_FIXED,
+            GentleResult.Unresolved => EXIT_UNRESOLVED,
+            GentleResult.DisplayDisturbed => EXIT_DISPLAY_DISTURBED,
+            _ => EXIT_ERROR,
+        };
+    }
 
     Console.WriteLine("=== Before ===");
     MpoDetector.PrintStatus();
@@ -192,14 +232,17 @@ Console.Error.WriteLine();
 Console.Error.WriteLine("Commands:");
 Console.Error.WriteLine("  status             Show per-display MPO plane assignment");
 Console.Error.WriteLine("  fix                Fix MPO if on wrong display (skips if already correct)");
+Console.Error.WriteLine("  fix --gentle       Non-resetting fix: 1) CCD primary-path reorder, 2) NVAPI commit 0x10,");
+Console.Error.WriteLine("                     3) NVAPI sourceId=0 commit 0x10. Stops at first success; aborts on display drop");
 Console.Error.WriteLine("  settle-fix         Wait for displays to settle, detect + fix with retries");
 Console.Error.WriteLine("  watch              (deprecated) Alias for settle-fix");
 Console.Error.WriteLine();
 Console.Error.WriteLine("Options:");
 Console.Error.WriteLine("  --force            Run NVAPI reconfiguration even if MPO looks correct");
+Console.Error.WriteLine("  --step N           With --gentle: run only step 1 (1a + 1b retry), 1a, 1b, 2 or 3");
 Console.Error.WriteLine("  --dry-run          Show what would happen without making changes");
 Console.Error.WriteLine("  --delay=N          Settle delay in seconds before first check (default: 15)");
 Console.Error.WriteLine("  --retries=N        Max retry attempts (default: 3)");
 Console.Error.WriteLine();
-Console.Error.WriteLine("Exit codes: 0=ok, 1=error, 2=fixed, 3=unresolved");
+Console.Error.WriteLine("Exit codes: 0=ok, 1=error, 2=fixed, 3=unresolved, 4=display dropped/changed (--gentle)");
 return EXIT_ERROR;
