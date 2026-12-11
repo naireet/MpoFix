@@ -4,9 +4,10 @@ using NvAPIWrapper.Native.Display;
 namespace MpoFix;
 
 /// <summary>
-/// Forces NVIDIA driver display path reconfiguration via NVAPI,
-/// which triggers MPO plane reassignment to the primary display.
-/// Same mechanism as toggling primary in NVIDIA App.
+/// LEGACY (<c>fix --legacy-reload</c> only): reapplies the NVIDIA display config with
+/// DriverReloadAllowed | ForceModeEnumeration. This resets the display links, which incidentally
+/// re-assigns the MPO planes, but can drop an HDMI 2.1 monitor for ~40 s or permanently.
+/// The default fix is <see cref="GentleFixer"/>.
 /// </summary>
 internal static class MpoFixer
 {

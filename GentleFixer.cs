@@ -10,11 +10,13 @@ namespace MpoFix;
 internal enum GentleResult { AlreadyOk, Fixed, Unresolved, DisplayDisturbed, Error }
 
 /// <summary>
-/// Gentle MPO reassignment: tries progressively stronger but still non-resetting display commits and
-/// stops at the first one that moves the MPO planes onto the GDI primary. Unlike <see cref="MpoFixer"/>,
-/// it never uses NVAPI DriverReloadAllowed / ForceModeEnumeration or CCD SDC_FORCE_MODE_ENUMERATION,
-/// which can drop HDMI 2.1 links. After every step it verifies that all displays that were active are
-/// still active at the same mode, position, refresh and HDR state, and aborts on any disturbance.
+/// Default MPO reassignment. The shared MPO plane pool follows CCD path priority (the path at index 0)
+/// when Windows commits the topology without optimization, so step 1b — SetDisplayConfig with the GDI-primary
+/// path first plus SDC_NO_OPTIMIZATION — moves the planes without resetting any link (verified live 2026-12-11).
+/// Steps run in order and stop at the first that verifies <see cref="MpoState.OnPrimary"/>. Unlike the legacy
+/// <see cref="MpoFixer"/>, it never uses NVAPI DriverReloadAllowed / ForceModeEnumeration or CCD
+/// SDC_FORCE_MODE_ENUMERATION, which can drop HDMI 2.1 links. After every step it verifies that all displays that
+/// were active are still active at the same mode, position, refresh and HDR state, and aborts on any disturbance.
 /// </summary>
 internal static class GentleFixer
 {

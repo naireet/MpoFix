@@ -21,11 +21,13 @@ MPO is not a prerequisite for every Independent Flip or VRR/G-Sync path. Those c
 
 2. **Decision** — Treats the output with the highest `MaxPlanes` above 1 as the MPO holder and compares it with the Windows primary. Ties select the first enumerated output. No detected holder produces `Unknown`, not a confirmed mismatch. This heuristic is useful for the observed issue, not a general per-application presentation diagnostic.
 
-3. **Repair** — Uses [NvAPIWrapper](https://github.com/falahati/NvAPIWrapper) to read the existing display paths and reapply **the same configuration** with `NvAPI_DISP_SetDisplayConfig` and `DriverReloadAllowed | ForceModeEnumeration`. After a 1.5-second wait, it checks whether the detected holder is primary.
+3. **Repair** — Reorders the active CCD display paths so the GDI-primary path is first and commits them with `SetDisplayConfig`. The shared MPO plane pool follows **CCD path priority** (the path at index 0, see Microsoft's [path priority order](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/path-priority-order)) when Windows commits the topology **without optimization** (`SDC_NO_OPTIMIZATION`). The same modes, positions, refresh rates and HDR state are re-applied, so no link is reset. After each step it re-checks the holder and verifies every display is still active and unchanged. See [Repair Steps](#repair-steps).
 
 The repair does not set `OverlayTestMode`, disable MPO in the registry, toggle DSC, choose a new display mode, replace EDID, or arbitrarily assign planes to a named monitor. It does not change which monitor Windows considers primary.
 
-**Displays may briefly flicker during repair. Avoid running repairs while gaming or streaming.** Ordinary `fix` skips reconfiguration when detection is already `OnPrimary`; `fix --force` and the final fallback in `settle-fix` can reconfigure even when detection is uncertain.
+**Earlier versions** reapplied the NVAPI config with `DriverReloadAllowed | ForceModeEnumeration`. That is not what toggling the primary in NVIDIA App does: it is a driver-level link reset that moved the planes only as a side effect, and it dropped an HDMI 2.1 monitor for ~40 s in roughly 15–25% of runs (once permanently). It is still available as `fix --legacy-reload`, but nothing uses it by default.
+
+**A display may blink during repair. Avoid running repairs while gaming or streaming.** Ordinary `fix` skips reconfiguration when detection is already `OnPrimary`; `fix --force` and the final fallback in `settle-fix` can reconfigure even when detection is uncertain.
 
 ### Why `MaxPlanes`, Not `MaxRGBPlanes`?
 
@@ -57,17 +59,18 @@ From the installed directory:
 | Command | Behavior |
 | --- | --- |
 | `.\mpofix.exe status` | Show detected displays and plane counts; makes no display changes. Also the default with no arguments. |
-| `.\mpofix.exe fix --dry-run` | Preview the repair path without reapplying the display configuration. |
-| `.\mpofix.exe fix` | Skip if already `OnPrimary`; otherwise attempt repair, including when detection is `Unknown`. |
-| `.\mpofix.exe fix --force` | Reapply the configuration even if detection says it is already correct. |
+| `.\mpofix.exe fix --dry-run` | Preview the repair steps (path order, flags) without applying anything. |
+| `.\mpofix.exe fix` | Skip if already `OnPrimary`; otherwise run the [repair steps](#repair-steps), including when detection is `Unknown`. `--gentle` is accepted as an alias. |
+| `.\mpofix.exe fix --force` | Run the repair even if detection says it is already correct. |
+| `.\mpofix.exe fix --step N` | Run a single repair step: `1` (1a plus conditional 1b), `1a`, `1b`, `2` or `3`. |
 | `.\mpofix.exe settle-fix --delay=15 --retries=3` | Wait, check, and retry, then attempt a forced repair if still unresolved. |
-| `.\mpofix.exe fix --gentle` | Non-resetting repair (see below). Accepts `--dry-run`, `--force` and `--step N`. |
+| `.\mpofix.exe fix --legacy-reload` | **Last resort.** Old NVAPI `DriverReloadAllowed \| ForceModeEnumeration` reset. Prints a warning; can drop HDMI 2.1 displays. Cannot be combined with `--step`. |
 
-**Run `status` and `fix --dry-run` before enabling automation**, then try a real repair only when display flicker is acceptable. `--dry-run` and `--force` are parsed only by `fix`. In particular, **`settle-fix --dry-run` does not provide a dry run**: the flag is ignored and a real repair can occur.
+**Run `status` and `fix --dry-run` before enabling automation**, then try a real repair only when a brief blink is acceptable. `--dry-run`, `--force`, `--step` and `--legacy-reload` are parsed only by `fix`. In particular, **`settle-fix --dry-run` does not provide a dry run**: the flag is ignored and a real repair can occur.
 
-### Gentle Mode (`fix --gentle`)
+### Repair Steps
 
-The default `fix` reapplies the NVAPI config with `DriverReloadAllowed | ForceModeEnumeration`, which can drop an HDMI 2.1 link for tens of seconds. `fix --gentle` never uses those flags (or CCD `SDC_FORCE_MODE_ENUMERATION`). It tries these steps in order and stops at the first one that verifies `OnPrimary` (checked 1.5 s and 3 s after each step):
+`fix` and `settle-fix` never use NVAPI `DriverReloadAllowed` / `ForceModeEnumeration` or CCD `SDC_FORCE_MODE_ENUMERATION`. The steps run in order and stop at the first one that verifies `OnPrimary` (checked 1.5 s and 3 s after each step):
 
 | Step | Action | Flags |
 | --- | --- | --- |
@@ -76,21 +79,22 @@ The default `fix` reapplies the NVAPI config with `DriverReloadAllowed | ForceMo
 | `2` | NVAPI `SetDisplayConfig` on the current config. | `ForceCommitVideoPresentNetwork` (`0x10`) |
 | `3` | NVAPI `SetDisplayConfig` with every path's `sourceId` set to 0, so the driver assigns source 0 to the GDI primary. Source modes, positions and targets are preserved. | `0x10` |
 
-After each step it compares every display that was active (by CCD target) against the starting baseline: still active, same resolution, position, refresh rate and HDR state. On any drop or change it logs the details, watches up to 60 s for the display to come back, and exits `4` without trying further steps.
+In practice `1a` is usually a no-op because Windows optimizes away an unchanged topology. `1b` is the step that moves the planes. In a live test (RTX 5080, driver 621.14, HDMI 2.1 4K240 HDR + DP 1440p) it moved MPO in both directions within a few seconds, with no display drop and no mode, position or HDR change. Steps `2` and `3` remain as fallbacks.
 
-`--step 1` runs `1a` plus the conditional `1b`; `--step 1a`, `1b`, `2` or `3` runs just that step. Like `fix`, it skips when already `OnPrimary` unless `--force` is given. Gentle mode writes every step to `%LOCALAPPDATA%\mpofix.log`.
+After each step it compares every display that was active (by CCD target) against the starting baseline: still active, same resolution, position, refresh rate and HDR state. On any drop or change it logs the details, watches up to 60 s for the display to come back, and exits `4` without trying further steps.
 
 ### Settle and Retry Behavior
 
 `settle-fix` defaults to `--delay=15 --retries=3`; both values are integers clamped to at least 1. It waits the initial delay, then makes up to three detection attempts:
 
 - `OnPrimary`: exit without reconfiguring.
-- `OffPrimary`: wait 5 seconds and check again. Skip if now `OnPrimary`; otherwise attempt a repair, even if the second check becomes `Unknown`.
-- `Unknown` or a failed repair: retry after a backoff of `delay × attempt` seconds, unless this was the last attempt.
+- `OffPrimary`: wait 5 seconds and check again. Skip if now `OnPrimary`; otherwise run the repair steps, even if the second check becomes `Unknown`.
+- `Unknown` or an unresolved repair: retry after a backoff of `delay × attempt` seconds, unless this was the last attempt.
+- A display drop or mode/position/refresh/HDR change during a repair stops `settle-fix` immediately with exit code `4`; it does not retry.
 
-After all attempts are exhausted, it makes **one additional forced repair attempt**, even if every check was `Unknown`. It is not a purely conditional or harmless monitoring command.
+After all attempts are exhausted, it makes **one additional forced repair attempt** (the same steps), even if every check was `Unknown`. It is not a purely conditional or harmless monitoring command.
 
-With defaults, the initial wait and backoffs total 60 seconds if all attempts are used (`15 + 15 + 30`). Mismatch confirmations add 5 seconds each, and applied repairs add 1.5-second verification waits; detection and driver calls take additional time. This is bounded by attempt count, **not a strict 60-second timeout**. It exits after the sequence rather than watching continuously.
+With defaults, the initial wait and backoffs total 60 seconds if all attempts are used (`15 + 15 + 30`). Mismatch confirmations add 5 seconds each, and each applied repair step adds 3 seconds of verification; detection and driver calls take additional time. This is bounded by attempt count, **not a strict 60-second timeout**. It exits after the sequence rather than watching continuously.
 
 The old `watch` command is deprecated; use `settle-fix` for new automation.
 
@@ -125,15 +129,13 @@ Here, `MPO: YES` and the word "active" reflect the detector's plane-count heuris
 
 | Code | Meaning in the current CLI |
 | --- | --- |
-| `0` | `status` completed, or `settle-fix` found `OnPrimary` and skipped repair. `status` returns 0 even when it prints a mismatch or "No displays found"; read its output. |
-| `1` | `fix` failed (including failed verification), or an unrecognized command was supplied. |
-| `2` | `fix` returned success, including an already-correct no-op or successful dry run; or `settle-fix` returned success from a repair attempt. It does not always mean a change occurred. |
-| `3` | `settle-fix` remained unresolved after its forced fallback, or `fix --gentle` ran all requested steps without reaching `OnPrimary`. |
-| `4` | `fix --gentle` detected a dropped display or a changed mode/position/refresh/HDR state and stopped. |
+| `0` | `status` completed; `fix` found `OnPrimary` (or ran a dry run) and changed nothing; or `settle-fix` found `OnPrimary` and skipped repair. `status` returns 0 even when it prints a mismatch or "No displays found"; read its output. |
+| `1` | An error (e.g. display config could not be read, invalid `--step`, failed `--legacy-reload`), or an unrecognized command was supplied. |
+| `2` | `fix` or `settle-fix` moved MPO to the primary and verified it. `fix --legacy-reload` also returns 2 for an already-correct no-op or dry run. |
+| `3` | `fix` ran all requested steps without reaching `OnPrimary`, or `settle-fix` remained unresolved after its forced fallback. |
+| `4` | `fix` or `settle-fix` detected a dropped display or a changed mode/position/refresh/HDR state and stopped. |
 
-`fix --gentle` returns `0` when already `OnPrimary` (or after a dry run), `2` when a step moved MPO to the primary, and `1` on errors.
-
-`settle-fix` and deprecated `watch` append timestamped progress and outcomes to `%LOCALAPPDATA%\mpofix.log` for the account running the task. This is **not a full console transcript**: detailed detector/NVAPI output and final status tables are console-only. `status` and plain `fix` do not write this log (`fix --gentle` does). Log writes are best-effort, so an unwritable location may leave no file.
+`fix`, `settle-fix` and deprecated `watch` append timestamped progress (each step, path order, flags and verification results) to `%LOCALAPPDATA%\mpofix.log` for the account running the task. Final status tables are console-only, and `status` does not write the log. Log writes are best-effort, so an unwritable location may leave no file.
 
 Task Scheduler can display application exit code 2 as **`0x2`**. When the action actually launched MpoFix, that is MpoFix's success result, not a generic failure. Check Task History and the latest log entry to distinguish it from a scheduler launch/path error. Treat `0` and `2` as successful MpoFix outcomes, with the command-specific caveats above.
 
