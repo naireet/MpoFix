@@ -42,6 +42,8 @@ Microsoft defines [`MaxPlanes`](https://learn.microsoft.com/en-us/windows-hardwa
 
 For automation, publish once and use a stable installed executable, **not `dotnet run`**. The latter needs the SDK and source tree and can build on each invocation.
 
+**Prebuilt releases:** [GitHub Releases](https://github.com/naireet/MpoFix/releases) carry a framework-dependent win-x64 zip (needs the .NET 10 runtime) and a `SHA256SUMS.txt` covering the zip and every file in it. For automation, pin a release by tag and verify those hashes, rather than pointing at a local `bin\` folder that changes with every rebuild.
+
 From the repository directory, publish for 64-bit Windows:
 
 ```text
@@ -138,6 +140,43 @@ Here, `MPO: YES` and the word "active" reflect the detector's plane-count heuris
 `fix`, `settle-fix` and deprecated `watch` append timestamped progress (each step, path order, flags and verification results) to `%LOCALAPPDATA%\mpofix.log` for the account running the task. Final status tables are console-only, and `status` does not write the log. Log writes are best-effort, so an unwritable location may leave no file.
 
 Task Scheduler can display application exit code 2 as **`0x2`**. When the action actually launched MpoFix, that is MpoFix's success result, not a generic failure. Check Task History and the latest log entry to distinguish it from a scheduler launch/path error. Treat `0` and `2` as successful MpoFix outcomes, with the command-specific caveats above.
+
+### Scripting Contract
+
+Scripts that call MpoFix can rely on the following, from `v1.0.0` on. Changing any of it is a breaking change: it gets a new major version and is called out in the release notes. Anything not listed here (log wording, step details, column widths) may change in any release.
+
+**Commands that never reset a display link.** `status` only reads. `fix`, `fix --gentle`, `fix --step N` and `settle-fix` use the [repair steps](#repair-steps) and never NVAPI `DriverReloadAllowed` / `ForceModeEnumeration` or CCD `SDC_FORCE_MODE_ENUMERATION`; only `fix --legacy-reload` does. `--gentle` stays accepted as an alias of the default `fix` behaviour so older scripts keep working.
+
+**When a repair can happen.** `fix` without `--force` changes nothing when detection is `OnPrimary` (exit `0`) and does repair on `OffPrimary` or `Unknown`. A caller that must never touch the displays on `Unknown` should run `status` first and call `fix` only on a mismatch. `settle-fix` always ends with a forced attempt when its checks never reach `OnPrimary`, so it is not a conditional command.
+
+**`status` output.** Exit code `0` whenever it ran, whatever it found; read the output, not the exit code:
+
+- With no active displays: `No displays found.` on **stderr**, nothing on stdout.
+- Otherwise, a header line starting with `Display`, a dashed line, then one row per active display: GDI name (`\\.\DISPLAYn`), monitor name, then three integers (`Planes`, `RGB`, `YUV`), then `YES` in the Primary column for the primary and `YES`/`no` for MPO. Monitor names can contain spaces, so match the three integers after the name rather than splitting on whitespace, e.g. `^\s*\\\\\.\\DISPLAY\d+\s+(.+?)\s+(\d+)\s+(\d+)\s+(\d+)\b`.
+- After a blank line, exactly one verdict line, which maps to the detector's tri-state:
+
+| Verdict line prefix | State |
+| --- | --- |
+| `OK: MPO active on primary display (<monitor>)` | `OnPrimary` |
+| `MISMATCH: MPO on <monitor>, but primary is <monitor>` (followed by a hint line) | `OffPrimary` |
+| `WARNING: No display has MPO planes assigned.` | `Unknown` |
+
+Treat any other output, a timeout or a non-zero exit from `status` as `Unknown`.
+
+**Exit codes of `fix` and `settle-fix`** are those in [Exit Codes and Logs](#exit-codes-and-logs). How a caller should read them:
+
+| Code | Caller action |
+| --- | --- |
+| `0`, `2` | Success: MPO is on the primary (`0` without a change, `2` after a verified repair). |
+| `3` | Every step ran and MPO is still off the primary. No display dropped or changed mode, position, refresh rate or HDR state; MpoFix has nothing further to try. |
+| `4` | A display dropped, or its mode, position, refresh rate or HDR state changed, during a repair. MpoFix has already watched up to 60 s for it to come back; treat it as a display drop and restore the layout. |
+| `1` | Error or bad arguments; nothing was changed (except a failed `--legacy-reload`). |
+
+**Timing.** `status` takes well under a second. `fix` takes a few seconds per step (3 s of verification each); when a display drops it adds up to 60 s of recovery watching, so allow about 75 s before treating `fix` as hung. `settle-fix` is bounded by its attempts (see [Settle and Retry Behavior](#settle-and-retry-behavior)).
+
+**Log lines.** `fix` and `settle-fix` lines in `%LOCALAPPDATA%\mpofix.log` start with a local timestamp, `[yyyy-MM-dd HH:mm:ss] `, so a caller can pick out the entries near a display event. `status` never writes the log.
+
+**Unknown command.** Prints usage to stderr (ending with the exit-code summary) and exits `1` without touching the displays.
 
 ## Automation with Windows Task Scheduler
 
